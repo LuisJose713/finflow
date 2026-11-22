@@ -166,6 +166,67 @@ test('exports stream original bytes and retain filename and type', async () => {
   assert.match(result.headers.get('content-disposition'), /FinFlow.xlsx/);
 });
 
+test('statement preview forwards the browser file and its multipart boundary to the authenticated API', async () => {
+  const csv = 'Fecha;Descripción;Débito\n2026-11-20;Mercado;25000\n'.padEnd(2 * 1024 * 1024, '\n');
+  const upload = new FormData();
+  upload.set('accountId', '12');
+  upload.set('file', new Blob([csv], { type: 'text/csv' }), 'extracto.csv');
+  const token = jwt();
+  const frontend = new Request(origin + '/api/session?__finflow_path=imports%2Fstatements%2Fpreview', {
+    method: 'POST', headers: { Origin: origin, Cookie: '__Host-finflow_session=' + token }, body: upload
+  });
+  const handle = createSessionHandler({ fetchImpl: async (url, options) => {
+    assert.equal(url, 'https://finflow-backend-production.up.railway.app/imports/statements/preview');
+    assert.equal(options.headers.get('Authorization'), 'Bearer ' + token);
+    assert.equal(options.headers.get('Content-Type'), frontend.headers.get('Content-Type'));
+    const form = await new Response(options.body, { headers: options.headers }).formData();
+    assert.equal(form.get('accountId'), '12');
+    assert.equal(form.get('file').name, 'extracto.csv');
+    assert.equal(await form.get('file').text(), csv);
+    return response({ rows: [{ amount: 25000 }] });
+  } });
+  const result = await handle(frontend);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { rows: [{ amount: 25000 }] });
+});
+
+test('confirmation sends JSON once and statement files stay limited to authenticated preview', async () => {
+  let calls = 0;
+  const cookie = '__Host-finflow_session=' + jwt();
+  const confirmation = { confirmed: true, rows: [{ rowNumber: 2, include: true, amount: 25000 }] };
+  const handle = createSessionHandler({ fetchImpl: async (url, options) => {
+    calls++;
+    assert.match(url, /\/imports\/statements\/confirm$/);
+    assert.equal(options.headers.get('Content-Type'), 'application/json');
+    assert.deepEqual(JSON.parse(options.body.toString()), confirmation);
+    return response({ created: 1 });
+  } });
+  for (const [path, options, status] of [
+    ['imports/statements/preview', { method: 'POST', body: {} }, 401],
+    ['imports/statements/preview', { method: 'POST', cookie, source: 'https://other.example', body: {} }, 403],
+    ['imports/statements/preview', { method: 'POST', cookie, body: {} }, 415],
+    ['imports/statements/confirm', { cookie }, 405],
+    ['imports/statements/anything', { method: 'POST', cookie }, 404],
+  ]) {
+    assert.equal((await handle(request(path, options))).status, status, path);
+  }
+  const file = new FormData();
+  file.set('file', new Blob([new Uint8Array(4 * 1024 * 1024)]), 'extracto.csv');
+  for (const [path, status] of [['imports/statements/preview', 413], ['imports/statements/confirm', 413]]) {
+    const upload = new Request(origin + '/api/' + path, { method: 'POST', headers: { Origin: origin, Cookie: cookie }, body: file });
+    assert.equal((await handle(upload)).status, status);
+  }
+  const normalFile = new FormData();
+  normalFile.set('file', new Blob(['text']), 'extracto.csv');
+  const confirmUpload = new Request(origin + '/api/imports/statements/confirm', {
+    method: 'POST', headers: { Origin: origin, Cookie: cookie }, body: normalFile
+  });
+  assert.equal((await handle(confirmUpload)).status, 415);
+  assert.equal(calls, 0);
+  assert.equal((await handle(request('imports/statements/confirm', { method: 'POST', cookie, body: confirmation }))).status, 200);
+  assert.equal(calls, 1);
+});
+
 test('missing sessions and disallowed upstream targets fail closed', async () => {
   let calls = 0;
   const handle = createSessionHandler({ fetchImpl: async () => { calls++; return response({}); } });

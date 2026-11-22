@@ -2,6 +2,11 @@ const UPSTREAM = 'https://finflow-backend-production.up.railway.app';
 const ACCESS_COOKIE = '__Host-finflow_session';
 const REFRESH_COOKIE = '__Host-finflow_refresh';
 const FAMILIES = new Set(['auth', 'transactions', 'goals', 'planned-expenses', 'accounts', 'budgets', 'categories', 'recurring', 'privacy', 'billing', 'admin', 'ai', 'preferences', 'notifications']);
+const STATEMENT_PREVIEW = 'imports/statements/preview';
+const STATEMENT_CONFIRM = 'imports/statements/confirm';
+const JSON_BODY_LIMIT = 1024 * 1024;
+// The API caps the file at 3 MiB. Leave room for multipart metadata.
+const STATEMENT_BODY_LIMIT = 3 * 1024 * 1024 + 64 * 1024;
 const NO_STORE = { 'Cache-Control': 'private, no-store, max-age=0', 'Vary': 'Cookie', 'X-Content-Type-Options': 'nosniff' };
 
 function json(body, status = 200, cookies = []) {
@@ -49,11 +54,16 @@ export function createSessionHandler({ fetchImpl = globalThis.fetch, timeoutMs =
     const method = request.method.toUpperCase();
     const rawPath = url.searchParams.get('__finflow_path') || url.pathname.replace(/^\/api\//, '');
     const path = rawPath.replace(/^\//, '');
+    const statementPreview = path === STATEMENT_PREVIEW;
+    const statementImport = statementPreview || path === STATEMENT_CONFIRM;
     if (!/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9._-]+)*$/.test(path) ||
-        path.split('/').some(part => part === '.' || part === '..') || !FAMILIES.has(path.split('/')[0])) {
+        path.split('/').some(part => part === '.' || part === '..') ||
+        (!statementImport && !FAMILIES.has(path.split('/')[0]))) {
       return json({ error: 'Ruta no disponible.' }, 404);
     }
-    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return json({ error: 'Método no permitido.' }, 405);
+    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || (statementImport && method !== 'POST')) {
+      return json({ error: 'Método no permitido.' }, 405);
+    }
     // SameSite is defense in depth. Every write also requires its exact browser origin.
     if (!['GET', 'HEAD'].includes(method) && request.headers.get('origin') !== url.origin) {
       return json({ error: 'Origen de solicitud no permitido.' }, 403);
@@ -61,6 +71,7 @@ export function createSessionHandler({ fetchImpl = globalThis.fetch, timeoutMs =
     const stored = cookiesOf(request);
     let access = stored.get(ACCESS_COOKIE);
     const refresh = stored.get(REFRESH_COOKIE);
+    if (statementImport && !access && !refresh) return json({ error: 'Sesión requerida.' }, 401);
     let responseCookies = [];
     // Sign-in and signup verify credentials upstream before creating fresh cookies.
     const publicAuth = ['auth/login', 'auth/register', 'auth/google/login', 'auth/google/register'].includes(path);
@@ -78,12 +89,26 @@ export function createSessionHandler({ fetchImpl = globalThis.fetch, timeoutMs =
         return json(null, 204, clearCookies());
       }
       let body;
+      let forwardedContentType;
       if (!['GET', 'HEAD'].includes(method)) {
+        const contentType = request.headers.get('content-type') || '';
+        const mime = contentType.split(';', 1)[0].trim().toLowerCase();
+        const limit = statementPreview ? STATEMENT_BODY_LIMIT : JSON_BODY_LIMIT;
+        if (Number(request.headers.get('content-length')) > limit) {
+          return json({ error: 'Solicitud demasiado grande.' }, 413);
+        }
+        if (statementPreview && (mime !== 'multipart/form-data' || !/;\s*boundary\s*=\s*"?[^";\s]/i.test(contentType))) {
+          return json({ error: 'Envía el extracto como archivo adjunto.' }, 415);
+        }
         const bytes = await request.arrayBuffer();
-        if (bytes.byteLength > 1024 * 1024) return json({ error: 'Solicitud demasiado grande.' }, 413);
-        if (bytes.byteLength && !(request.headers.get('content-type') || '').toLowerCase().startsWith('application/json'))
+        if (bytes.byteLength > limit) return json({ error: 'Solicitud demasiado grande.' }, 413);
+        if (bytes.byteLength && !statementPreview && mime !== 'application/json') {
           return json({ error: 'Se requiere JSON.' }, 415);
-        body = bytes.byteLength ? Buffer.from(bytes) : undefined;
+        }
+        if (bytes.byteLength) {
+          body = Buffer.from(bytes);
+          forwardedContentType = statementPreview ? contentType : 'application/json';
+        }
       }
       if (path === 'auth/session' && method === 'POST') {
         // One-time migration: the backend validates the legacy JWT before cookies exist.
@@ -109,7 +134,7 @@ export function createSessionHandler({ fetchImpl = globalThis.fetch, timeoutMs =
       }
       if (!publicAuth && !publicRead && !access) return json({ error: 'Sesión requerida.' }, 401);
       const headers = new Headers({ Accept: request.headers.get('accept') || 'application/json' });
-      if (body) headers.set('Content-Type', 'application/json');
+      if (forwardedContentType) headers.set('Content-Type', forwardedContentType);
       if (!publicAuth && access) headers.set('Authorization', `Bearer ${access}`);
       const query = new URLSearchParams(url.searchParams);
       query.delete('__finflow_path');
